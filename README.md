@@ -47,8 +47,9 @@ Running it again on an already resized phone is a no-op.
 Samsung's PIT is **not** modified, so it still describes the old layout. Before
 flashing stock firmware with Odin, flash a **stock N9005 PIT with Re-Partition
 ticked**, otherwise Odin may write the stock cache image into the new system
-area. Restoring the old table from TWRP: `sgdisk -l <backup>/sgdisk-backup.bin
-/dev/block/mmcblk0`, then reformat system/cache/hidden/userdata.
+area. Restoring the old table from TWRP (its sgdisk only accepts long
+options): `sgdisk --load-backup=<backup>/sgdisk-backup.bin /dev/block/mmcblk0`,
+then reboot recovery and reformat system/cache/hidden/userdata.
 
 ## Testing
 
