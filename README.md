@@ -18,7 +18,8 @@ GApps package.
    and 23–26 are either stock or already resized.
 2. Backs up `param efs modemst1 modemst2 boot recovery backup fsg fsc persist
    persdata`, the first 4 MiB of the eMMC (protective MBR, primary GPT, Samsung
-   PIT), the backup GPT and an `sgdisk` table backup to **microSD / USB OTG**,
+   PIT) and an `sgdisk` table backup (which also holds the backup GPT) to
+   **microSD / USB OTG**,
    each verified by SHA-256.
 3. Rewrites only GPT entries 23–26 with `sgdisk`, keeping their names, type
    GUIDs and unique GUIDs.
@@ -51,9 +52,15 @@ area. Restoring the old table from TWRP: `sgdisk -l <backup>/sgdisk-backup.bin
 
 ## Testing
 
-`tests/loop-test.sh` rehearses the full flow on a sparse image carrying a copy
-of a real hlte partition table (`sudo bash tests/loop-test.sh head-8192.bin
-gpt-backup-33.bin`).
+- `tests/chroot-test.sh`: full rehearsal with the **recovery's own binaries**
+  (TWRP 3.7.0_9-0 busybox, sgdisk 0.8.10.2, e2fsprogs 1.42.9) in an ARM chroot
+  under qemu-user, against a loop device carrying a copy of a real hlte
+  partition table. `sudo bash tests/chroot-test.sh <twrp-sbin> head-8192.bin gpt-backup-33.bin`
+- `tests/loop-test.sh`: the same flow with the host's tools.
+
+Recovery quirks handled: busybox `dd` cannot seek past 4 GiB (the backup GPT is
+read through `sgdisk --backup`), TWRP's sgdisk only accepts long options, and
+it exits 0 even when it refuses to write (every entry is re-read and checked).
 
 ## Credits
 

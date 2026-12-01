@@ -101,11 +101,11 @@ else
 fi
 # Every movable entry must still be a plain Linux-data entry with its stock unique GUID.
 for n in 23 24 25 26; do
-    info=$(sgdisk -i "$n" "$DISK") || die "Cannot read GPT entry $n."
+    info=$(sgdisk --info="$n" "$DISK") || die "Cannot read GPT entry $n."
     echo "$info" | grep -qi "Partition GUID code: $LINUX_GUID" || die "Entry $n has an unexpected type GUID."
     echo "$info" | grep -qi "Partition unique GUID: $(printf '%08X' "$n")-0000-0000-0000-000000000000" || die "Entry $n has an unexpected unique GUID."
 done
-sgdisk -v "$DISK" >/dev/null 2>&1 || die 'sgdisk reports GPT problems. No changes made.'
+sgdisk --verify "$DISK" >/dev/null 2>&1 || die 'sgdisk reports GPT problems. No changes made.'
 say "Device: ${HLTE_DEVICE:-$DEVICE}, disk $DISK_SECTORS sectors, layout state: $STATE."
 
 if [ "$STATE" = resized ]; then
@@ -168,7 +168,8 @@ format_parts() {
         case "$name" in
             userdata)
                 # Leave 16 KiB at the end (fstab length=-16384 on this family).
-                blocks=$(( ($(part_size "$p") * 512 - 16384) / 4096 ))
+                # Sector arithmetic only: 4096-byte block = 8 sectors, 16 KiB = 32 sectors.
+                blocks=$(( ($(part_size "$p") - 32) / 8 ))
                 mke2fs -t ext4 -b 4096 -m 0 -L userdata -E nodiscard -F "$dev" "$blocks" >/dev/null ;;
             *)
                 mke2fs -t ext4 -b 4096 -m 0 -L "$name" -E nodiscard -F "$dev" >/dev/null ;;
@@ -195,12 +196,16 @@ say 'Backing up critical partitions...'
 for item in $CRITICAL; do
     save "$P${item%%:*}" "${item#*:}"
 done
-# Sectors 0-8191: protective MBR, primary GPT and Samsung PIT. Last 33: backup GPT.
+# Sectors 0-8191: protective MBR, primary GPT and Samsung PIT. Recovery dd
+# cannot seek past 4 GiB, so the backup GPT at the end of the eMMC is captured
+# through sgdisk (64-bit safe): its backup file holds MBR, both headers and
+# the entry array.
 dd if="$DISK" of="$BACKUP/head-8192.bin" bs=512 count=8192 2>/dev/null || die 'GPT head backup failed.'
-dd if="$DISK" of="$BACKUP/gpt-backup-33.bin" bs=512 skip=$((DISK_SECTORS - 33)) count=33 2>/dev/null || die 'Backup GPT copy failed.'
-sgdisk -b "$BACKUP/sgdisk-backup.bin" "$DISK" >/dev/null || die 'sgdisk table backup failed.'
-sgdisk -p "$DISK" >"$BACKUP/partitions-before.txt" 2>&1 || true
-for f in head-8192.bin gpt-backup-33.bin sgdisk-backup.bin partitions-before.txt; do
+[ "$(wc -c <"$BACKUP/head-8192.bin")" = 4194304 ] || die 'GPT head backup has the wrong size.'
+sgdisk --backup="$BACKUP/sgdisk-backup.bin" "$DISK" >/dev/null 2>&1 || die 'sgdisk table backup failed.'
+[ "$(wc -c <"$BACKUP/sgdisk-backup.bin")" = $((3 * 512 + 128 * 128)) ] || die 'sgdisk backup has an unexpected size.'
+sgdisk --print "$DISK" >"$BACKUP/partitions-before.txt" 2>&1 || true
+for f in head-8192.bin sgdisk-backup.bin partitions-before.txt; do
     echo "$(hash "$BACKUP/$f")  $f" >>"$BACKUP/SHA256SUMS"
 done
 sync
@@ -208,9 +213,9 @@ say "Backups verified in $BACKUP"
 
 # Fingerprints of everything that must not change.
 cp "$BACKUP/head-8192.bin" "$WORK/head-before.bin"
-cp "$BACKUP/gpt-backup-33.bin" "$WORK/tail-before.bin"
+cp "$BACKUP/sgdisk-backup.bin" "$WORK/sgd-before.bin"
 for e in $FIXED; do n=${e%%:*}; echo "$n $(hash $P$n)"; done >"$WORK/fixed-before.txt"
-for n in $(seq 1 22); do sgdisk -i "$n" "$DISK"; done >"$WORK/entries-before.txt" 2>&1
+for n in $(seq 1 22); do sgdisk --info="$n" "$DISK"; done >"$WORK/entries-before.txt" 2>&1
 
 # ------------------------------------------------------------ GPT update ---
 say 'Updating GPT entries 23-26. Do not interrupt.'
@@ -219,27 +224,46 @@ for e in $TARGET "26:userdata:$TARGET_DATA_START:$DATA_END"; do
     IFS=: read n name first last <<EOF
 $e
 EOF
-    set -- "$@" -n "$n:$first:$last" -c "$n:$name" -t "$n:$LINUX_GUID" -u "$n:$(printf '%08X' "$n")-0000-0000-0000-000000000000"
+    set -- "$@" --new="$n:$first:$last" --change-name="$n:$name" --typecode="$n:$LINUX_GUID" --partition-guid="$n:$(printf '%08X' "$n")-0000-0000-0000-000000000000"
 done
-sgdisk -d 26 -d 25 -d 24 -d 23 "$@" "$DISK" >"$WORK/sgdisk.log" 2>&1 || {
+sgdisk --delete=26 --delete=25 --delete=24 --delete=23 "$@" "$DISK" >"$WORK/sgdisk.log" 2>&1 || {
     cat "$WORK/sgdisk.log"
-    die "sgdisk failed. Restore with: sgdisk -l $BACKUP/sgdisk-backup.bin $DISK"
+    die "sgdisk failed. Restore with: sgdisk --load-backup=$BACKUP/sgdisk-backup.bin $DISK"
 }
 sync
+# Old sgdisk builds exit 0 even when they refuse to write, so check the result.
+entry_bounds() { sgdisk --info="$1" "$DISK" 2>/dev/null | awk '/^First sector:/ {f=$3} /^Last sector:/ {l=$3} END {print f ":" l}'; }
+if [ "$(entry_bounds 23)" = 376832:5095423 ] && grep -qi 'abort' "$WORK/sgdisk.log"; then
+    cat "$WORK/sgdisk.log"
+    die 'sgdisk refused to write. The partition table is unchanged.'
+fi
+for e in $TARGET "26:userdata:$TARGET_DATA_START:$DATA_END"; do
+    IFS=: read n name first last <<EOF
+$e
+EOF
+    [ "$(entry_bounds "$n")" = "$first:$last" ] || {
+        cat "$WORK/sgdisk.log"
+        die "Entry $n was not written as $first-$last. Restore with: sgdisk --load-backup=$BACKUP/sgdisk-backup.bin $DISK"
+    }
+done
 blockdev --rereadpt "$DISK" 2>/dev/null || true
 sleep 2
 
 # ------------------------------------------------------------ verification ---
 dd if="$DISK" of="$WORK/head-after.bin" bs=512 count=8192 2>/dev/null
-dd if="$DISK" of="$WORK/tail-after.bin" bs=512 skip=$((DISK_SECTORS - 33)) count=33 2>/dev/null
-# Allowed byte offsets (1-based, as printed by cmp -l): header CRCs, and the
-# first/last LBA fields (entry offset 32..47) of entries 23-26.
-allowed_diffs() { # file_before file_after header_offset entries_offset [mbr]
-    cmp -l "$1" "$2" | awk -v h="$3" -v e="$4" -v mbr="${5:-0}" '
+sgdisk --backup="$WORK/sgd-after.bin" "$DISK" >/dev/null 2>&1 || die 'Cannot re-read the GPT after the update.'
+# Allowed byte offsets (1-based, as printed by cmp -l): the protective MBR
+# record (optional), CRC32 fields of the given headers, and the first/last LBA
+# fields (entry offset 32..47) of entries 23-26.
+allowed_diffs() { # file_before file_after "header_offsets" entries_offset [mbr]
+    cmp -l "$1" "$2" | awk -v hs="$3" -v e="$4" -v mbr="${5:-0}" '
+        BEGIN { nh = split(hs, h, " ") }
         { off = $1 - 1; ok = 0
-          if (mbr && off >= 440 && off < 510) ok = 1          # protective MBR record
-          if (off >= h + 16 && off < h + 20) ok = 1          # header CRC32
-          if (off >= h + 88 && off < h + 92) ok = 1          # entry array CRC32
+          if (mbr && off >= 440 && off < 510) ok = 1
+          for (j = 1; j <= nh; j++) {
+              if (off >= h[j] + 16 && off < h[j] + 20) ok = 1   # header CRC32
+              if (off >= h[j] + 88 && off < h[j] + 92) ok = 1   # entry array CRC32
+          }
           for (i = 23; i <= 26; i++) {
               base = e + (i - 1) * 128
               if (off >= base + 32 && off < base + 48) ok = 1
@@ -248,13 +272,15 @@ allowed_diffs() { # file_before file_after header_offset entries_offset [mbr]
         END { exit bad }'
 }
 allowed_diffs "$WORK/head-before.bin" "$WORK/head-after.bin" 512 1024 1 ||
-    die "Primary GPT/PIT changed outside entries 23-26! Restore: sgdisk -l $BACKUP/sgdisk-backup.bin $DISK"
-allowed_diffs "$WORK/tail-before.bin" "$WORK/tail-after.bin" $((32 * 512)) 0 ||
-    die "Backup GPT changed outside entries 23-26! Restore: sgdisk -l $BACKUP/sgdisk-backup.bin $DISK"
-sgdisk -v "$DISK" >/dev/null 2>&1 || die 'sgdisk verify failed after update.'
-for n in $(seq 1 22); do sgdisk -i "$n" "$DISK"; done >"$WORK/entries-after.txt" 2>&1
+    die "Primary GPT/PIT changed outside entries 23-26! Restore: sgdisk --load-backup=$BACKUP/sgdisk-backup.bin $DISK"
+# sgdisk backup file: MBR @0, main header @512, backup header @1024, entries @1536.
+allowed_diffs "$WORK/sgd-before.bin" "$WORK/sgd-after.bin" "512 1024" 1536 1 ||
+    die "Backup GPT changed outside entries 23-26! Restore: sgdisk --load-backup=$BACKUP/sgdisk-backup.bin $DISK"
+cmp -s "$WORK/head-before.bin" "$WORK/head-after.bin" && die 'GPT unchanged after sgdisk. Nothing was written.'
+sgdisk --verify "$DISK" >/dev/null 2>&1 || die 'sgdisk verify failed after update.'
+for n in $(seq 1 22); do sgdisk --info="$n" "$DISK"; done >"$WORK/entries-after.txt" 2>&1
 cmp -s "$WORK/entries-before.txt" "$WORK/entries-after.txt" || die 'Entries 1-22 differ after update!'
-sgdisk -p "$DISK" >"$BACKUP/partitions-after.txt" 2>&1 || true
+sgdisk --print "$DISK" >"$BACKUP/partitions-after.txt" 2>&1 || true
 
 if ! layout_is "$TARGET" "$TARGET_DATA_START" "$DATA_END"; then
     say 'GPT updated and verified, but the kernel still uses the old table.'

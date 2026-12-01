@@ -13,7 +13,7 @@ dd if="$HEAD" of="$IMG" conv=notrunc status=none
 dd if="$TAIL" of="$IMG" bs=512 seek=$((SECTORS - 33)) conv=notrunc status=none
 # Put recognisable data in a few protected partitions so content hashes mean something.
 for p in 11:efs 12:modemst1 14:boot 21:persist; do
-  n=${p%%:*}; start=$(sgdisk -i "$n" "$IMG" | awk '/First sector/ {print $3}')
+  n=${p%%:*}; start=$(sgdisk --info="$n" "$IMG" | awk '/First sector/ {print $3}')
   head -c 1048576 /dev/urandom | dd of="$IMG" bs=512 seek="$start" conv=notrunc status=none
 done
 LOOP=$(losetup -fP --show "$IMG")
