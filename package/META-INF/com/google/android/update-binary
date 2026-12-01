@@ -1,0 +1,27 @@
+#!/sbin/sh
+# TWRP calls: update-binary <api> <outfd> <zip>
+OUTFD=$2
+ZIP=$3
+export OUTFD
+ui() { echo "ui_print $*" >&"$OUTFD"; echo ui_print >&"$OUTFD"; }
+ui '========================================'
+ui ' Galaxy Note 3 (hlte) System 3.5 GiB'
+ui ' repartitioner'
+ui '========================================'
+T=/tmp/hlte-repartition
+rm -rf "$T"
+mkdir -p "$T"
+unzip -o "$ZIP" 'tools/*' -d "$T" >/dev/null 2>&1 || { ui 'ERROR: cannot extract tools'; exit 1; }
+chmod 0755 "$T"/tools/*
+# Prefer bundled static tools when present, else TWRP's own.
+[ -d "$T/tools/bin" ] && chmod 0755 "$T"/tools/bin/* && export PATH="$T/tools/bin:$PATH"
+# The check package (marker file inside it) or any zip whose name contains
+# "check" only runs the read-only preflight.
+MODE=--apply
+case "${ZIP##*/}" in *check*|*CHECK*) MODE=--check ;; esac
+[ -e "$T/tools/CHECK_ONLY" ] && MODE=--check
+ui "Mode: $MODE"
+/sbin/sh "$T/tools/repartition.sh" "$MODE" >/tmp/hlte-repartition.log 2>&1
+rc=$?
+[ "$rc" = 0 ] || ui "Failed (exit $rc). Full log: /tmp/hlte-repartition.log"
+exit "$rc"
